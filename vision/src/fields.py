@@ -39,7 +39,8 @@ def _confidence_for_span(words: list[tuple[str, float]], span: tuple[int, int]) 
 
 
 def extract_labeled_field(
-    image: np.ndarray, box: tuple[int, int, int, int], pattern: str, group: int = 1
+    image: np.ndarray, box: tuple[int, int, int, int], pattern: str, group: int = 1,
+    scale: int | None = None, border: int = 0,
 ) -> FieldResult:
     """OCR a 'Label: value' line and pull out the value with `pattern`.
 
@@ -49,9 +50,11 @@ def extract_labeled_field(
 
     A label that OCR'd cleanly but has no trailing value (e.g. an intentionally
     blank "Ethnicity:") is treated as a valid empty field, not a failure.
+
+    `scale` and `border` are passed through to ocr.read_line_words.
     """
     roi = ocr.crop(image, box)
-    words = ocr.read_line_words(roi)
+    words = ocr.read_line_words(roi, scale=scale, border=border)
     line = " ".join(w for w, _ in words)
     m = re.search(pattern, line, re.IGNORECASE)
     if not m:
@@ -162,6 +165,38 @@ def extract_date(image: np.ndarray, line_box: tuple[int, int, int, int]) -> tupl
     return FieldResult(value=value, confidence=conf, valid=parsed is not None), parsed
 
 
+# Upscale factors extract_year_first_date() compares; both read every sample date.
+_YEAR_FIRST_DATE_UPSCALES = (3, 4)
+_YEAR_FIRST_DATE_RE = re.compile(r"(\d{4})/(\d{2})/(\d{2})")
+
+
+def extract_year_first_date(image: np.ndarray, line_box: tuple[int, int, int, int]) -> tuple[FieldResult, date | None]:
+    """Read a YYYY/MM/DD date from the line in `line_box`, returned as DD/MM/YYYY
+    like extract_date() (its digit-by-digit read doesn't suit this layout, whose
+    "8/" prints touching and merges into one blob).
+
+    Tesseract scores slash-separated dates low even when correct, so the whole
+    line is read at two scales instead: reads that differ, or that aren't a real
+    calendar date, are invalid. Returns (field, parsed date).
+    """
+    roi = ocr.crop(image, line_box)
+    reads = []
+    for scale in _YEAR_FIRST_DATE_UPSCALES:
+        words = ocr.read_line_words(roi, scale=scale)
+        m = _YEAR_FIRST_DATE_RE.search(" ".join(w for w, _ in words))
+        if m:
+            reads.append((m.groups(), _confidence_for_span(words, m.span())))
+    if not reads:
+        return FieldResult(value="", confidence=0.0, valid=False), None
+    (year, month, day), conf = max(reads, key=lambda r: r[1])
+    value = f"{day}/{month}/{year}"
+    parsed = parse_date(value)
+    agree = len(reads) == len(_YEAR_FIRST_DATE_UPSCALES) and len({r[0] for r in reads}) == 1
+    if not agree:
+        return FieldResult(value=value, confidence=conf, valid=False), None
+    return FieldResult(value=value, confidence=conf, valid=parsed is not None), parsed
+
+
 DATE_TEXT_RE = re.compile(r"^\s*(\d{1,2})\s*[/.\-]\s*(\d{1,2})\s*[/.\-]\s*(\d{4})\s*$")
 
 
@@ -186,6 +221,48 @@ def format_date(d: date) -> str:
 def age_on(dob: date, on: date) -> int:
     """Whole years between `dob` and `on` -- the age a report prints for its capture date."""
     return on.year - dob.year - ((on.month, on.day) < (dob.month, dob.day))
+
+
+# One end of a layer range, "IPL/INL + 15.6". OCR reads the "µm" after each and
+# the wave dash between them unreliably, so neither is relied on.
+_LAYER_BOUNDARY_RE = re.compile(r"([A-Za-z]+(?:/[A-Za-z]+)?)\s*([+-])\s*(\d+\.\d)")
+# This small print loses its "/" when binarized ("GCL/IPL" read "GCUIPL"), so it's
+# OCR'd as grayscale, at these scales: 6x is the most reliable, the rest cross-check.
+_LAYER_UPSCALES = (6, 5, 4)
+_LAYER_OCR_BORDER = 12
+
+
+def extract_layer_range(
+    image: np.ndarray, box: tuple[int, int, int, int], known_boundaries: frozenset[str],
+) -> FieldResult:
+    """Read an OCT Angiography panel's "ILM + 2.6 µm ~ IPL/INL + 15.6 µm" line,
+    returned as "ILM + 2.6um ~ IPL/INL + 15.6um" (plain "um", so the CSV doesn't
+    garble in a spreadsheet that assumes another encoding).
+
+    Which layers a report covers is what tells a patient's reports apart, so the
+    line is checked harder than tesseract's confidence alone, which is erratic on
+    this print (48-92 on correct reads). Read at several scales, it's valid only if
+    some read's boundary names are all in `known_boundaries` -- a mangled name
+    can't turn into a real one -- and every read agrees on the sign and offset. A
+    line that can't be parsed at all is returned as read, for a reviewer to correct.
+    """
+    roi = ocr.crop(image, box)
+    reads = []
+    line = ""
+    for scale in _LAYER_UPSCALES:
+        words = ocr.read_line_words(roi, scale=scale, binarize=False, border=_LAYER_OCR_BORDER)
+        line = line or " ".join(w for w, _ in words)
+        matches = list(_LAYER_BOUNDARY_RE.finditer(" ".join(w for w, _ in words)))
+        if len(matches) == 2:
+            conf = sum(_confidence_for_span(words, m.span()) for m in matches) / 2
+            reads.append((tuple(m.groups() for m in matches), conf))
+    if not reads:
+        return FieldResult(value=line, confidence=0.0, valid=False)
+    known = [r for r in reads if all(name in known_boundaries for name, _, _ in r[0])]
+    bounds, conf = (known or reads)[0]
+    offsets_agree = len({tuple(b[1:] for b in r[0]) for r in reads}) == 1
+    value = " ~ ".join(f"{name} {sign} {offset}um" for name, sign, offset in bounds)
+    return FieldResult(value=value, confidence=conf, valid=bool(known) and offsets_agree)
 
 
 def extract_panel_value(image: np.ndarray, row_box: tuple[int, int, int, int], decimal: bool) -> FieldResult:

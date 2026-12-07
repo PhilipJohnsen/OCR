@@ -42,9 +42,20 @@ def read_line(roi_bgr: np.ndarray, psm: int = 7) -> tuple[str, float]:
     return line, mean_conf
 
 
-def read_line_words(roi_bgr: np.ndarray, psm: int = 7) -> list[tuple[str, float]]:
-    """OCR a ROI, returning each recognized word with its own confidence, in reading order."""
-    processed = _preprocess(roi_bgr)
+def read_line_words(
+    roi_bgr: np.ndarray, psm: int = 7, scale: int | None = None, binarize: bool = True, border: int = 0,
+) -> list[tuple[str, float]]:
+    """OCR a ROI, returning each recognized word with its own confidence, in reading order.
+    `scale` overrides settings.OCR_UPSCALE. `binarize=False` keeps the upscaled grayscale,
+    for print too small to survive thresholding. `border` adds that many white pixels around
+    the crop (see read_number on text touching the crop edge)."""
+    if binarize:
+        processed = _preprocess(roi_bgr, scale=scale)
+    else:
+        scale = scale or settings.OCR_UPSCALE
+        processed = cv2.resize(cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY), None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    if border:
+        processed = cv2.copyMakeBorder(processed, border, border, border, border, cv2.BORDER_CONSTANT, value=255)
     data = pytesseract.image_to_data(
         processed, config=f"--psm {psm}", output_type=pytesseract.Output.DICT
     )
@@ -113,14 +124,17 @@ def read_number(
     the upscale factor -- across the 13 GlaucomaReport samples, 3x and 4x each
     occasionally return nothing, drop a digit or score a clean "75" at 0, but
     rarely on the same crop. So the number is read at both (NUMBER_UPSCALES)
-    and combined: an empty read defers to the other; agreeing reads keep the
-    higher confidence; disagreeing reads return the more confident value but
-    the *lower* confidence, so the field gets flagged -- two scales seeing
-    different digits is exactly the case a human should check.
+    and combined: an empty or zero-confidence read defers to the other;
+    agreeing reads keep the higher confidence; disagreeing reads return the
+    more confident value but the *lower* confidence, so the field gets
+    flagged -- two scales seeing different digits is exactly the case a human
+    should check. A zero-confidence read doesn't count as seeing anything:
+    Hg16's GCL+ "75" reads "7" at 0 at 4x but "75" at 96 at 3x, and letting
+    that "7" disagree dragged a correct read to 0.
     """
     allowed = "0123456789." if decimal else "0123456789"
     reads = [_read_number_at(roi_bgr, dark_threshold, allowed, scale) for scale in NUMBER_UPSCALES]
-    reads = [r for r in reads if r[0]] or reads
+    reads = [r for r in reads if r[0] and r[1] > 0] or reads
     values = {v for v, _ in reads}
     best = max(reads, key=lambda r: r[1])
     if len(values) == 1:

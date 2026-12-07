@@ -1,13 +1,14 @@
 """Orchestrates ROI extraction for one report image into a flat CSV-ready row.
 
 Supports multiple Topcon report layouts (config/GlaucomaHood.py,
-config/GlaucomaReport.py, ...) selected via the `report_type` argument. Both
-currently share the same human-readable column-naming convention --
+config/GlaucomaReport.py, config/OCTA.py) selected via the `report_type`
+argument. All share the same human-readable column-naming convention --
 "<Display Name>" / "<Display Name> confidence", a single `avg_confidence`
-rollup, and Nasal/Temporal eye-mirrored labels via _hood_clock_label() /
-_gcl_sector_label() -- but each report type has its own header/body
-extractor since the underlying fields printed on the two layouts differ.
+rollup, and Nasal/Temporal labels mirrored by eye -- but each report type has
+its own header/body extractor since the underlying fields printed on the
+layouts differ.
 """
+import math
 import re
 import shutil
 from pathlib import Path
@@ -15,12 +16,13 @@ from typing import Any
 
 import cv2
 
-from config import GlaucomaHood, GlaucomaReport, settings
-from . import align, fields, sectors
+from config import GlaucomaHood, GlaucomaReport, OCTA, settings
+from . import align, density, fields, sectors
 
 REPORT_CONFIGS = {
     "GlaucomaHood": GlaucomaHood,
     "GlaucomaReport": GlaucomaReport,
+    "OCTA": OCTA,
 }
 
 FILENAME_RE = re.compile(
@@ -34,6 +36,7 @@ NUMERIC_RANGES = {
     "image_quality": (0, 100),
     "age": (0, 120),
     "rnfl": (0, 350),  # applies to every quadrant/clock-hour/GCL sector thickness value, in um
+    "density": (0, 100),  # OCTA vessel density, in %
 }
 
 # A name never ends in punctuation, but a stray mark just after the last glyph
@@ -75,6 +78,44 @@ HOOD_CLOCK_LABELS_L = {
 HOOD_QUADRANT_LABELS = {"S": "RNFL Superior", "T": "RNFL Temporal", "N": "RNFL Nasal", "I": "RNFL Inferior"}
 
 
+# GlaucomaReport's "Average thickness RNFL(um)" values, derived from the clock
+# wheel rather than OCR'd off the printed panel: each is the mean of its
+# component sectors, rounded half-up to a whole um. The component names are
+# the same set for either eye (only their wheel positions mirror), so no eye
+# handling is needed here.
+RNFL_THICKNESS_AVERAGES = {
+    "RNFL Avg total thickness": tuple(HOOD_CLOCK_LABELS_L.values()),
+    "RNFL Avg superior thickness": ("RNFL Superior Superior", "RNFL Superior Nasal", "RNFL Superior Temporal"),
+    "RNFL Avg inferior thickness": ("RNFL Inferior Inferior", "RNFL Inferior Nasal", "RNFL Inferior Temporal"),
+}
+RNFL_WHEEL_COLUMNS = frozenset(HOOD_CLOCK_LABELS_L.values())
+
+
+def derive_rnfl_thickness(row: dict[str, Any]) -> list[float]:
+    """Write the RNFL_THICKNESS_AVERAGES columns into `row` from its wheel
+    columns, and return their confidences. Each confidence is the mean of its
+    components' confidences. A missing or implausible component blanks the
+    value with confidence 0 -- that component is already flagged for review
+    itself, and the GUI re-derives these whenever a reviewer corrects a wheel
+    value (see GUI/gui.py)."""
+    lo, hi = NUMERIC_RANGES["rnfl"]
+    confidences = []
+    for display_name, components in RNFL_THICKNESS_AVERAGES.items():
+        try:
+            values = [float(row[c]) for c in components]
+        except (KeyError, ValueError):
+            values = None
+        if values and all(lo <= v <= hi for v in values):
+            value = str(math.floor(sum(values) / len(values) + 0.5))
+            confidence = round(sum(row[f"{c} confidence"] for c in components) / len(components), 1)
+        else:
+            value, confidence = "", 0.0
+        row[display_name] = value
+        row[f"{display_name} confidence"] = confidence
+        confidences.append(confidence)
+    return confidences
+
+
 def _hood_clock_label(hour: int, eye: str) -> str:
     base = HOOD_CLOCK_LABELS_L[hour]
     if eye == "L":
@@ -104,6 +145,24 @@ def _gcl_sector_label(prefix: str, position: str, eye: str) -> str:
     if eye != "L":
         suffix = suffix.replace("Temporal", "\0").replace("Nasal", "Temporal").replace("\0", "Nasal")
     return f"{prefix} {suffix}"
+
+
+# OCTA's density map, for a LEFT eye report (Nasal on the left, as above; the
+# samples' fundus photos confirm it, with the optic disc on the nasal side).
+OCTA_DENSITY_LABELS_L = {
+    "top": "Density Superior",
+    "left": "Density Nasal",
+    "center": "Density Central",
+    "right": "Density Temporal",
+    "bottom": "Density Inferior",
+}
+
+
+def _octa_density_label(position: str, eye: str) -> str:
+    label = OCTA_DENSITY_LABELS_L[position]
+    if eye == "L":
+        return label
+    return label.replace("Temporal", "\0").replace("Nasal", "Temporal").replace("\0", "Nasal")
 
 
 class LayoutMismatch(Exception):
@@ -197,6 +256,9 @@ def extract_report(image_path: Path, report_type: str = "GlaucomaHood") -> dict[
     if is_hood:
         eye_for_mapping = _extract_hood_header(image, config, row, field_confidences, low_confidence_rois, reasons)
         _extract_hood_body(image, config, eye_for_mapping, row, field_confidences, low_confidence_rois, reasons)
+    elif report_type == "OCTA":
+        eye_for_mapping = _extract_octa_header(image, config, row, field_confidences, low_confidence_rois, reasons)
+        _extract_octa_body(image, config, eye_for_mapping, row, field_confidences, low_confidence_rois, reasons)
     else:
         eye_for_mapping = _extract_glaucoma_report_header(
             image, config, row, field_confidences, low_confidence_rois, reasons
@@ -374,7 +436,8 @@ def _extract_glaucoma_report_header(image, config, row, field_confidences, low_c
 def _extract_glaucoma_report_body(image, config, eye_for_mapping, row, field_confidences, low_confidence_rois, reasons):
     """RNFL 12-slice clock wheel (same naming/eye-mirroring scheme as
     GlaucomaHood), GCL++/GCL+ macula 6-sector grids (mirrored the same way),
-    average RNFL thickness, and disc topography panel."""
+    average RNFL thickness (derived from the wheel), and disc topography
+    panel."""
     lo, hi = NUMERIC_RANGES["rnfl"]
 
     # Wheel and GCL boxes are anchors, re-fit to each printed number's actual
@@ -393,20 +456,8 @@ def _extract_glaucoma_report_body(image, config, eye_for_mapping, row, field_con
             result = fields.FieldResult(value=value, confidence=conf, valid=value != "" and lo <= float(value) <= hi)
             _write_named_field(row, field_confidences, low_confidence_rois, reasons, display_name, result, box)
 
-    # "Average thickness RNFL(um)" panel: "Label   value" rows; only the
-    # right-aligned value is located and OCR'd (see fields.extract_panel_value).
-    average_labels = {
-        "rnfl_avg_total": "RNFL Total Thickness",
-        "rnfl_avg_superior": "RNFL Superior",
-        "rnfl_avg_inferior": "RNFL Inferior",
-    }
-    for key, display_name in average_labels.items():
-        box = config.RNFL_AVERAGE_FIELDS[key]
-        result = fields.extract_panel_value(image, box, decimal=False)
-        _write_named_field(
-            row, field_confidences, low_confidence_rois, reasons, display_name, result, box,
-            numeric_range=NUMERIC_RANGES["rnfl"],
-        )
+    # "Average thickness RNFL(um)" panel: derived from the wheel just read.
+    field_confidences.extend(derive_rnfl_thickness(row))
 
     # Disc Topography panel: "Label (unit)   value" rows, decimal value.
     disc_labels = {
@@ -425,6 +476,80 @@ def _extract_glaucoma_report_body(image, config, eye_for_mapping, row, field_con
         box = config.DISC_TOPOGRAPHY_FIELDS[key]
         result = fields.extract_panel_value(image, box, decimal=True)
         _write_named_field(row, field_confidences, low_confidence_rois, reasons, display_name, result, box)
+
+
+def _extract_octa_header(image, config, row, field_confidences, low_confidence_rois, reasons) -> str:
+    """OCTA's header fields, the same set as GlaucomaReport's: ID, Name, Gender,
+    DOB, Age, Fixation, Scantype, R/L eye, Image quality, Capture Date. Age is
+    computed from DOB and Capture Date rather than OCR'd. Returns the eye value
+    ('L'/'R'), defaulting to 'L' when unreadable, so callers can resolve N/T
+    sides."""
+    text_fields = {
+        "ID": (config.TEXT_FIELDS["patient_id"], r"ID:?\s*([\w-]+)", config.LARGE_TEXT_UPSCALE),
+        "Name": (config.TEXT_FIELDS["name"], NAME_PATTERN, config.LARGE_TEXT_UPSCALE),
+        "Gender": (config.TEXT_FIELDS["gender"], r"Gender:?\s*(\w*)", None),
+        "Fixation": (config.TEXT_FIELDS["fixation"], r"Fixation:?\s*(.*)", None),
+        "Scantype": (config.TEXT_FIELDS["scan_info"], r"Scan:?\s*(.*)", None),
+    }
+    for display_name, (box, pattern, scale) in text_fields.items():
+        result = fields.extract_labeled_field(image, box, pattern, scale=scale, border=config.TEXT_OCR_BORDER)
+        _write_named_field(row, field_confidences, low_confidence_rois, reasons, display_name, result, box)
+
+    capture_box = config.CAPTURE_DATE_LINE
+    capture_result, capture_date = fields.extract_year_first_date(image, capture_box)
+    _write_named_field(row, field_confidences, low_confidence_rois, reasons, "Capture Date", capture_result, capture_box)
+    dob_box = config.DOB_LINE
+    dob_result, dob = fields.extract_year_first_date(image, dob_box)
+    _write_named_field(row, field_confidences, low_confidence_rois, reasons, "DOB", dob_result, dob_box)
+
+    # Same derivation as GlaucomaReport's Age: a bad Age is reviewed via the DOB
+    # crop, and the GUI re-derives it when a reviewer corrects either date.
+    if dob and capture_date:
+        age_result = fields.FieldResult(
+            value=str(fields.age_on(dob, capture_date)),
+            confidence=min(dob_result.confidence, capture_result.confidence),
+            valid=True,
+        )
+    else:
+        age_result = fields.FieldResult(value="", confidence=0.0, valid=False)
+    _write_named_field(
+        row, field_confidences, low_confidence_rois, reasons, "Age", age_result, dob_box,
+        numeric_range=NUMERIC_RANGES["age"], review_as="DOB",
+    )
+
+    # --- eye laterality ------------------------------------------------------
+    eye_result = fields.extract_eye_laterality(image, config.EYE_BOX)
+    _write_named_field(row, field_confidences, low_confidence_rois, reasons, "R/L eye", eye_result, config.EYE_BOX)
+
+    # --- image quality ---------------------------------------------------------
+    quality_result, quality_band = fields.extract_image_quality(image, config.IMAGE_QUALITY_BOX)
+    quality_valid = _write_named_field(
+        row, field_confidences, low_confidence_rois, reasons, "Image quality", quality_result,
+        config.IMAGE_QUALITY_BOX, numeric_range=NUMERIC_RANGES["image_quality"],
+    )
+    row["image_quality_band"] = quality_band
+    is_low_scan_quality = quality_valid and float(quality_result.value) < settings.IMAGE_QUALITY_LOW_THRESHOLD
+    row["low_scan_quality"] = is_low_scan_quality
+    if is_low_scan_quality:
+        reasons.append("low_scan_quality")
+
+    return eye_result.value if eye_result.value in ("L", "R") else "L"
+
+
+def _extract_octa_body(image, config, eye_for_mapping, row, field_confidences, low_confidence_rois, reasons):
+    """The layer range under each angiography panel -- what tells several reports
+    of the same patient and eye apart -- and the density map's five values."""
+    for display_name, box in config.LAYER_RANGE_BOXES.items():
+        result = fields.extract_layer_range(image, box, config.LAYER_BOUNDARIES)
+        _write_named_field(row, field_confidences, low_confidence_rois, reasons, display_name, result, box)
+
+    for position, (value, conf, box) in density.read_density_map(image, config).items():
+        display_name = _octa_density_label(position, eye_for_mapping)
+        result = fields.FieldResult(value=value, confidence=conf, valid=value != "")
+        _write_named_field(
+            row, field_confidences, low_confidence_rois, reasons, display_name, result, box,
+            numeric_range=NUMERIC_RANGES["density"], confidence_threshold=settings.OCTA_DENSITY_CONFIDENCE_THRESHOLD,
+        )
 
 
 def _save_review_crops(image, stem: str, flagged_rois: list[tuple[str, tuple[int, int, int, int]]]):

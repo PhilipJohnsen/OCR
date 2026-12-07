@@ -5,9 +5,10 @@ import shutil
 import sys
 from pathlib import Path
 
-# ROI coordinates in config/GlaucomaHood.py and config/GlaucomaReport.py were
-# calibrated against reports exported at this exact resolution. Any input image
-# that doesn't match gets flagged instead of silently mis-cropped.
+# ROI coordinates in config/GlaucomaHood.py were calibrated against reports
+# exported at this exact resolution. Any input image that doesn't match gets
+# flagged instead of silently mis-cropped. GlaucomaReport and OCTA declare their
+# own size in their config.
 EXPECTED_IMAGE_SIZE = (1286, 909)  # (width, height)
 
 INPUT_DIR = "reference"
@@ -72,6 +73,10 @@ TESSERACT_CMD = _resolve_tesseract_cmd()
 FIELD_CONFIDENCE_THRESHOLD = 90      # below this, a single field is untrustworthy
 ROW_CONFIDENCE_THRESHOLD = 80        # below this average, the whole row needs review
 IMAGE_QUALITY_LOW_THRESHOLD = 40     # Topcon's own scan-quality score; below is a poor scan
+# OCTA density values feed numeric analysis, so a wrong value passing unreviewed
+# costs far more than an extra review. In a stress test of 12,000 known numbers,
+# 23 of 2,347 at 90+ were wrong, 1 of 477 at 94+, and 0 of 106 at 95+.
+OCTA_DENSITY_CONFIDENCE_THRESHOLD = 95
 
 # OCR upscale factor applied to every ROI crop before recognition. Tesseract is
 # much more reliable on small print when the crop is enlarged first. Swept 2-6x

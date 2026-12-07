@@ -133,19 +133,14 @@ GCL_PLUS_SECTOR_BOXES = {
 # the digits' ink extents at this cutoff plus a 3px margin.
 GCL_DARK_THRESHOLD = 60
 
-# "Average thickness RNFL(um)" panel: each row is a "Label   value" line, read
-# the same way as the header TEXT_FIELDS (OCR the row, regex out the trailing
-# number).
-# Each box stops just above its row's underline rule (y 481/505/529).
-RNFL_AVERAGE_FIELDS = {
-    "rnfl_avg_total": (1083, 463, 1252, 481),
-    "rnfl_avg_superior": (1083, 487, 1252, 505),
-    "rnfl_avg_inferior": (1083, 511, 1252, 529),
-}
+# The "Average thickness RNFL(um)" panel isn't read -- its three values are
+# derived from the RNFL clock wheel instead (see src/extract.py's
+# derive_rnfl_thickness).
 
-# Disc Topography panel: ten "Label (unit)   value" rows, read the same way.
-# Same as above, each box ends just above that row's underline rule (every
-# 23px from y 585 to 792).
+# Disc Topography panel: ten "Label (unit)   value" rows, read the same way
+# as the header TEXT_FIELDS (OCR the row, regex out the trailing number).
+# Each box ends just above that row's underline rule (every 23px from y 585
+# to 792).
 DISC_TOPOGRAPHY_FIELDS = {
     "disc_area": (1006, 566, 1252, 585),
     "cup_area": (1006, 589, 1252, 608),

@@ -24,7 +24,7 @@ sys.path.insert(0, str(VISION_DIR))
 
 from config import settings  # noqa: E402
 from src import discover, fields  # noqa: E402
-from src.extract import extract_report  # noqa: E402
+from src.extract import RNFL_WHEEL_COLUMNS, derive_rnfl_thickness, extract_report  # noqa: E402
 from src.output import write_rows_csv  # noqa: E402
 
 try:
@@ -53,18 +53,15 @@ OVERALL_CONFIDENCE_COLUMN = "avg_confidence"
 def _confidence_column(column: str) -> str:
     return f"{column}{CONFIDENCE_SUFFIX}"
 
-# Report types selectable in the GUI. "WIP" is a placeholder for a layout
-# that's still being calibrated -- it's listed so the dropdown already shows
-# where it will go, but selecting it refuses to run until real ROIs land in
-# vision/config/.
-REPORT_TYPES = ["GlaucomaHood", "GlaucomaReport", "WIP"]
-IMPLEMENTED_REPORT_TYPES = {"GlaucomaHood", "GlaucomaReport"}
+# Report types selectable in the GUI.
+REPORT_TYPES = ["GlaucomaHood", "GlaucomaReport", "OCTA"]
 
 
-# GlaucomaReport's DD/MM/YYYY date columns. Its Age isn't OCR'd -- it's
-# derived from these two (see vision/src/extract.py) -- so a reviewer edit to
-# either one re-derives Age too.
+# GlaucomaReport's and OCTA's DD/MM/YYYY date columns. Their Age isn't OCR'd --
+# it's derived from these two (see vision/src/extract.py) -- so a reviewer edit
+# to either one re-derives Age too.
 DATE_COLUMNS = ("DOB", "Capture Date")
+DERIVED_AGE_REPORT_TYPES = ("GlaucomaReport", "OCTA")
 
 
 def _apply_reviewed_date(row: dict, column: str):
@@ -236,11 +233,6 @@ class ExtractionGUI(ttk.Frame):
         if self._worker and self._worker.is_alive():
             return
         report_type = self.report_type_var.get()
-        if report_type not in IMPLEMENTED_REPORT_TYPES:
-            messagebox.showinfo(
-                "Not yet available", f"The '{report_type}' report type isn't implemented yet."
-            )
-            return
         if not self.input_dir.is_dir():
             messagebox.showerror("Folder not found", f"{self.input_dir} does not exist.")
             return
@@ -597,8 +589,10 @@ class ExtractionGUI(ttk.Frame):
         row = self.last_rows[item.row_index]
         row[item.column] = self.review_value_var.get().strip()
         row[_confidence_column(item.column)] = 100.0
-        if row.get("report_type") == "GlaucomaReport" and item.column in DATE_COLUMNS:
+        if row.get("report_type") in DERIVED_AGE_REPORT_TYPES and item.column in DATE_COLUMNS:
             _apply_reviewed_date(row, item.column)
+        if row.get("report_type") == "GlaucomaReport" and item.column in RNFL_WHEEL_COLUMNS:
+            derive_rnfl_thickness(row)
         conf_cols = [c for c in row if c.endswith(CONFIDENCE_SUFFIX) and c != OVERALL_CONFIDENCE_COLUMN]
         if conf_cols:
             row[OVERALL_CONFIDENCE_COLUMN] = round(sum(row[c] for c in conf_cols) / len(conf_cols), 1)

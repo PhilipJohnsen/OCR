@@ -1,9 +1,9 @@
 # OCT Report Extractor
 
-A desktop program that reads exported **Topcon OCT glaucoma reports** (image
-files) and collects the printed values: patient details, RNFL thickness, GCL
-sectors, disc parameters and image quality. It puts them into one spreadsheet
-(CSV), with one row per report.
+A desktop program that reads exported **Topcon OCT glaucoma and OCT Angiography
+reports** (image files) and collects the printed values: patient details, RNFL
+thickness, GCL sectors, disc parameters, retinal layers, vessel density and image
+quality. It puts them into one spreadsheet (CSV), with one row per report.
 
 Each value is read with OCR (optical character recognition) and gets a
 confidence score. Values the program is unsure of are flagged. You can then
@@ -77,7 +77,7 @@ sends data anywhere.
    Choose the kind of report you're processing:
    - **GlaucomaHood**: *"3D Wide Glaucoma Report with VF test points"* (Hood report)
    - **GlaucomaReport**: *"3D Wide(H) Glaucoma Report"*
-   - *WIP* is a placeholder for a future report type and does nothing yet.
+   - **OCTA**: *"OCT Angiography Report"*
 
    The program checks the title of every image. Only images that match the
    chosen type are processed, so a folder with mixed report types is fine. Run
@@ -113,16 +113,16 @@ In the output folder:
 ## Supported reports and images
 
 - **File types:** `.jpg`, `.jpeg`, `.png`, `.tif`, `.tiff`
-- **Report types:** the two Topcon layouts listed above. Other report types
+- **Report types:** the three Topcon layouts listed above. Other report types
   are skipped. The log shows how many images were skipped and why.
 - **Image size matters.** The program knows where each value sits on the page,
   so the images must be standard exports from the device:
   - *GlaucomaHood*: exactly **1286 × 909 pixels**.
-  - *GlaucomaReport*: about **1285 × 908 pixels**. A few pixels of extra margin
-    or offset (for example a hand-cropped screenshot) is fine, because the
-    program lines the page up first. A report saved at a **different zoom /
-    resolution** isn't read. It gets flagged with an explanation instead of
-    giving wrong numbers.
+  - *GlaucomaReport*: about **1285 × 908 pixels**. *OCTA*: about **1286 × 909
+    pixels**. A few pixels of extra margin or offset (for example a hand-cropped
+    screenshot) is fine, because the program lines the page up first. A report
+    saved at a **different zoom / resolution** isn't read. It gets flagged with
+    an explanation instead of giving wrong numbers.
 - **Filenames:** any name works. If a file uses Topcon's standard name pattern
   (`<ID>_<YYYYMMDD>_<HHMMSS>_OCTReport_<L|R>_<n>`), the program also checks
   that the patient ID and eye in the filename match what is printed on the
@@ -139,30 +139,64 @@ OCR confidence (`RNFL Superior confidence`, from 0 to 100).
 - `image_quality_band`: the colour of Topcon's quality box (green / yellow / red).
 - `low_scan_quality`: `True` if the scan quality score is below 40.
 
-On GlaucomaReport, **Age is calculated** from DOB and Capture Date. It isn't
-read from the page. Dates are written as `DD/MM/YYYY`.
+On GlaucomaReport and OCTA, **Age is calculated** from DOB and Capture Date. It
+isn't read from the page. Dates are written as `DD/MM/YYYY`, including OCTA's,
+which the report itself prints as `YYYY/MM/DD`.
 
 **Measurement columns**, named after the anatomical sector:
 
 - *RNFL clock-hour sectors*, e.g. `RNFL Superior Superior`, `RNFL Nasal Top`,
   `RNFL Inferior Temporal`, etc. The program uses the eye (OD/OS) to name each
   sector correctly, since nasal and temporal are mirrored between the two eyes.
-- *RNFL averages:* `RNFL Total Thickness`, `RNFL Superior`, `RNFL Inferior`
+- *RNFL averages* (GlaucomaReport): `RNFL Avg total thickness`, `RNFL Avg superior thickness`,
+  `RNFL Avg inferior thickness`. These are **calculated** from the clock-hour
+  sectors, not read from the page: Total is the mean of all 12, Superior the
+  mean of Superior Superior / Nasal / Temporal, and Inferior the mean of
+  Inferior Inferior / Nasal / Temporal, each rounded to a whole number. Their
+  confidence is the mean confidence of those sectors. Because the report
+  rounds from unrounded measurements, a value can differ by 1 from the number
+  printed on the report.
 - *GCL++ / GCL+ sectors* (GlaucomaReport): `Superior`, `TemporalTop`,
   `NasalTop`, `TemporalBottom`, `NasalBottom`, `Inferior`
 - *Disc topography* (GlaucomaReport): `Disc Area`, `Cup Area`, `Rim Area`,
   `C/D Area Ratio`, `Linear CDR`, `Vertical CDR`, `Cup Volume`, `Rim Volume`,
   `Horizontal D.D`, `Vertical D.D`
+- *Layer ranges* (OCTA): `Superficial layer`, `Deep layer`, `Outer retina layer`,
+  `Choriocapillaris layer`, each as printed under that panel, e.g.
+  `ILM + 2.6um ~ IPL/INL + 15.6um`
+- *Vessel density* (OCTA), in %: `Density Superior`, `Density Inferior`,
+  `Density Nasal`, `Density Temporal`, `Density Central`
+
+**Several OCTA reports for one patient:** the layers to analyze are chosen before
+a report is generated, so one patient and eye can have several reports that look
+the same but print different layers and density values. Each report gets its own
+row. To tell them apart, or to keep only the layers your project uses, filter on
+`ID`, `R/L eye` and the layer range columns.
 
 **Quality-control columns:**
 
 | Column                                       | Meaning                                                                                                        |
 |----------------------------------------------|----------------------------------------------------------------------------------------------------------------|
 | `avg_confidence`                             | Average confidence across all fields of the report                                                            |
-| `needs_human_review`                         | `True` if any field is below 90 confidence, the average is below 80, scan quality is low, or the filename doesn't match |
+| `needs_human_review`                         | `True` if any field is below 90 confidence (95 for OCTA density values), the average is below 80, scan quality is low, or the filename doesn't match |
 | `human_reviewed`                             | `True` once every flagged field of that report was checked in the Human Review window                         |
 | `filename_patient_id_match` / `filename_eye_match` | Filename check (empty if the filename doesn't follow Topcon's pattern)                                     |
 | `layout_error`                               | Only present when a report couldn't be read at all, e.g. wrong image size. It says why.                        |
+
+On OCTA reports, confidence means something slightly different for two kinds of
+field, because OCR's own score is unreliable on them:
+
+- *Density values* are read two ways. A value scores 90 or above only if both
+  ways agree and every digit clearly looks like that digit and no other. Scores
+  below 90 mean a check failed, and the score then only shows how well the digits
+  matched. Density values are flagged below 95, not 90, because a wrong value
+  passing unreviewed would go straight into numeric analysis, so expect most of
+  them to need review. In a stress test of 12,000 known numbers, none of the 106
+  values at 95 or above were wrong, but that doesn't guarantee a value is correct.
+- *Dates and layer ranges* are also read several times and flagged if the reads
+  differ, even at a high score. A layer name the program doesn't recognize is
+  always flagged. If that name is correct, add it to `LAYER_BOUNDARIES` in
+  `vision/config/OCTA.py`.
 
 ## Human Review
 
@@ -348,16 +382,19 @@ vision/
     settings.py           Paths, confidence thresholds, expected image size, Tesseract lookup
     GlaucomaHood.py       Pixel boxes (ROIs) for every field on the Hood report
     GlaucomaReport.py     Pixel boxes + page landmarks for the 3D Wide(H) Glaucoma Report
+    OCTA.py               Pixel boxes + page landmarks for the OCT Angiography Report
+    octa_density_digits.png  Digit templates for OCTA's density values
   src/
     discover.py           Recursive image search + report-type detection from the title
-    align.py              Shifts GlaucomaReport images onto the reference page using its ruled lines
+    align.py              Shifts GlaucomaReport and OCTA images onto the reference page using its ruled lines
+    density.py            OCTA density map: digit template matching, cross-checked with Tesseract
     extract.py            Per-report pipeline: crop → OCR → validate → confidence → review flag
     fields.py             Field parsing (dates, ages, image-quality colour band)
     sectors.py            RNFL/GCL sector reading and OD/OS-aware naming
     ocr.py                Tesseract wrapper + image preprocessing
     output.py             CSV writer (fully quoted)
   reference/              Default input folder (empty in the repo)
-scripts/                  Tesseract vendoring + build scripts, Windows version resource
+scripts/                  Tesseract vendoring + build scripts, Windows version resource, OCTA digit template generator
 oct_extractor.spec        PyInstaller spec
 PACKAGING.md              Packaging/deployment details
 ```
@@ -367,15 +404,17 @@ PACKAGING.md              Packaging/deployment details
 1. **Find**: list images in the folder, or crawl subfolders (`src/discover.py`).
 2. **Classify**: OCR the report title and keep only images of the chosen type.
 3. **Check geometry**: GlaucomaHood must match 1286×909 exactly. GlaucomaReport
-   is aligned on its horizontal ruled lines first (`src/align.py`). Anything
-   that doesn't fit is flagged with `layout_error` and isn't read.
+   and OCTA are aligned on their horizontal ruled lines first (`src/align.py`).
+   Anything that doesn't fit is flagged with `layout_error` and isn't read.
 4. **Read fields**: each field is cropped from a fixed pixel box (the ROI in
    `vision/config/`), upscaled 4×, and run through Tesseract. RNFL/GCL numbers
-   are each read from a tight box of their own.
+   are each read from a tight box of their own. OCTA's density values move with
+   the fovea and sit on a busy color map, so `src/density.py` locates them first,
+   matches each digit against a template and checks the result with Tesseract.
 5. **Validate**: values are parsed (dates, numbers) and range-checked (e.g.
    RNFL 0–350 µm, age 0–120). Sector names are assigned according to the eye
    (OD/OS).
-6. **Flag**: a field under 90 confidence, a report average under 80, image
+6. **Flag**: a field under 90 confidence (95 for OCTA density), a report average under 80, image
    quality under 40, or a filename mismatch sets `needs_human_review`. Crops
    of the uncertain fields are saved to `review/<report>/` for the GUI.
 7. **Write** the fully quoted CSV (`src/output.py`).
@@ -384,8 +423,8 @@ PACKAGING.md              Packaging/deployment details
 `vision/config/` and measure the pixel boxes against a reference export at
 the device's standard resolution. Register it in `REPORT_CONFIGS` in
 `src/extract.py`, add title keywords in `src/discover.py`, and add it to
-`REPORT_TYPES` / `IMPLEMENTED_REPORT_TYPES` in `GUI/gui.py`. Check the result
-against reference reports whose values you have read by hand.
+`REPORT_TYPES` in `GUI/gui.py`. Check the result against reference reports whose
+values you have read by hand.
 
 ## Settings you may want to change
 
@@ -396,6 +435,7 @@ All of these are in `vision/config/settings.py`:
 | `FIELD_CONFIDENCE_THRESHOLD`  | 90           | A single field below this is flagged                      |
 | `ROW_CONFIDENCE_THRESHOLD`    | 80           | A report whose average is below this is flagged           |
 | `IMAGE_QUALITY_LOW_THRESHOLD` | 40           | Topcon scan quality below this is flagged                 |
+| `OCTA_DENSITY_CONFIDENCE_THRESHOLD` | 95     | An OCTA density value below this is flagged               |
 | `OCR_UPSCALE`                 | 4            | Crop enlargement before OCR (4x tested best)                 |
 | `EXPECTED_IMAGE_SIZE`         | (1286, 909)  | Required size for GlaucomaHood                            |
 | `INPUT_EXTENSIONS`            | jpg/jpeg/png/tif/tiff | Which files count as images                      |

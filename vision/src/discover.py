@@ -1,5 +1,5 @@
 """Finds report images anywhere under an arbitrary export tree and tells
-GlaucomaHood and GlaucomaReport images apart before the real extraction
+GlaucomaHood, GlaucomaReport and OCTA images apart before the real extraction
 pipeline runs.
 
 The tree's shape isn't assumed -- one site might export as
@@ -9,10 +9,10 @@ under a chosen root looking for image files directly, with no folder-name
 filtering, capped at MAX_CRAWL_DEPTH levels below root (a folder tree deeper
 than that is almost certainly not what someone meant to point this at).
 Classification can't rely on folder name, file name, or image dimensions
-either (both layouts export at the same resolution) -- it reads a small crop
-of the title, printed at the same position on both layouts, and checks for
-wording unique to each ("Created by Prof. Donald Hood" vs "3D Wide(H)
-Glaucoma Report").
+either (the layouts export at the same resolution) -- it reads a small crop
+of the title, printed at the same position on every layout, and checks for
+wording unique to each ("Created by Prof. Donald Hood", "3D Wide(H) Glaucoma
+Report", "OCT Angiography Report").
 """
 from pathlib import Path
 
@@ -90,8 +90,8 @@ def find_candidate_images(
 
 
 def detect_report_type(image_path: Path) -> str | None:
-    """Returns 'GlaucomaHood', 'GlaucomaReport', or None if the title crop
-    isn't confidently one or the other (unreadable image, unexpected layout,
+    """Returns 'GlaucomaHood', 'GlaucomaReport', 'OCTA', or None if the title
+    crop isn't confidently any of them (unreadable image, unexpected layout,
     truncated export) -- callers should skip/flag those rather than guess."""
     image = cv2.imread(str(image_path))
     if image is None:
@@ -113,6 +113,8 @@ def detect_report_type(image_path: Path) -> str | None:
         return "GlaucomaHood"
     if "glaucoma" in line_lower or "wide" in line_lower:
         return "GlaucomaReport"
+    if "angiography" in line_lower:
+        return "OCTA"
     return None
 
 

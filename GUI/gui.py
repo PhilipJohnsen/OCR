@@ -1,5 +1,6 @@
 """Tkinter GUI for batch-running the OCT report extraction pipeline (vision/)."""
 import queue
+import shutil
 import sys
 import threading
 import traceback
@@ -24,7 +25,10 @@ sys.path.insert(0, str(VISION_DIR))
 
 from config import settings  # noqa: E402
 from src import discover, fields  # noqa: E402
-from src.extract import RNFL_WHEEL_COLUMNS, derive_rnfl_thickness, extract_report  # noqa: E402
+from src.extract import (  # noqa: E402
+    RNFL_WHEEL_COLUMNS, SCAN_SIZE_DENSITY_CROP, derive_rnfl_thickness, extract_report, filename_eye,
+    mapping_eye, remap_eye_columns,
+)
 from src.output import write_rows_csv  # noqa: E402
 
 try:
@@ -43,6 +47,18 @@ CROP_TO_COLUMNS = {
 }
 
 REVIEW_IMAGE_MAX_DIM = 240
+
+# Reviewed with two buttons instead of a text field, and first among a report's
+# fields: its answer decides which Nasal/Temporal column every sector value
+# belongs in (see _commit_eye).
+EYE_COLUMN = "R/L eye"
+# Pre-selected when the eye couldn't be read.
+DEFAULT_REVIEW_EYE = "R"
+
+# The OCTA scan sizes a reviewer can pick for a report whose Scantype couldn't be
+# read: (button label, config/OCTA.py DENSITY_PROFILES key).
+SCAN_SIZE_CHOICES = (("3x3", "3.0x3.0"), ("4.5x4.5", "4.5x4.5"), ("6x6", "6.0x6.0"))
+SCAN_SIZE_SKIPPED_ERROR = "scan size not read or not 3x3/4.5x4.5/6x6 -- skipped by reviewer"
 
 # Every report type's per-field confidence column is "<Field> confidence",
 # rolled up into a single "avg_confidence" column (see src/extract.py).
@@ -129,6 +145,8 @@ class ExtractionGUI(ttk.Frame):
         self.crawl_subfolders_var = tk.BooleanVar(value=False)
 
         self._msg_queue: queue.Queue = queue.Queue()
+        # The reviewer's scan size choices, main thread -> worker: see _run_extraction.
+        self._scan_size_answers: queue.Queue = queue.Queue()
         self._worker: threading.Thread | None = None
         self.last_rows: list[dict] | None = None
 
@@ -348,20 +366,55 @@ class ExtractionGUI(ttk.Frame):
         return matched
 
     def _run_extraction(self, image_paths: list[Path], report_type: str):
+        """Extracts every image in order, except that an OCTA report whose scan
+        size couldn't be read (or has no density template) goes to the back of
+        the queue. Once only those are left, the reviewer picks each one's size
+        in a dialog (_ask_scan_size) and it is read again with that size; this
+        thread waits on _scan_size_answers for each choice."""
         rows = []
-        flagged = 0
         start = time.time()
-        self._msg_queue.put(("extract_start", len(image_paths)))
-        for i, path in enumerate(image_paths, 1):
-            row = extract_report(path, report_type=report_type)
+        total = len(image_paths)
+        self._msg_queue.put(("extract_start", total))
+
+        def record(row: dict, name: str):
             row.setdefault("human_reviewed", False)
             rows.append(row)
-            if row.get("needs_human_review"):
-                flagged += 1
-            self._msg_queue.put(("progress", i, len(image_paths), path.name, row))
+            self._msg_queue.put(("progress", len(rows), total, name, row))
+
+        deferred: list[tuple[Path, dict]] = []
+        for path in image_paths:
+            row = extract_report(path, report_type=report_type)
+            if row.get("scan_size_unknown"):
+                deferred.append((path, row))
+                self._msg_queue.put((
+                    "log", f"{path.name}: scan size not used ({row['scan_size_unknown']}) -- "
+                    "moved to the back of the queue",
+                ))
+                continue
+            record(row, path.name)
+
+        if deferred:
+            self._msg_queue.put(("log", f"\n{len(deferred)} report(s) need their scan size chosen by hand."))
+        for n, (path, row) in enumerate(deferred, 1):
+            crop_dir = self.review_dir / path.stem
+            crops = (crop_dir / "Scantype.png", crop_dir / f"{SCAN_SIZE_DENSITY_CROP}.png")
+            self._msg_queue.put(("ask_scan_size", path.name, n, len(deferred), crops))
+            scan_size = self._scan_size_answers.get()
+            if scan_size:
+                self._msg_queue.put(("log", f"{path.name}: scan size set by reviewer: {scan_size}"))
+                row = extract_report(path, report_type=report_type, scan_size=scan_size)
+            else:
+                # Failed, not reviewable: correcting the Scantype text in Human
+                # Review couldn't re-read the density map, so it gets no crops.
+                self._msg_queue.put(("log", f"{path.name}: skipped by reviewer"))
+                row["layout_error"] = SCAN_SIZE_SKIPPED_ERROR
+                row["needs_human_review"] = True
+                shutil.rmtree(crop_dir, ignore_errors=True)
+            record(row, path.name)
 
         self._write_rows_to_csv(rows)
         elapsed = time.time() - start
+        flagged = sum(1 for r in rows if r.get("needs_human_review"))
         self._msg_queue.put(("done", rows, flagged, elapsed))
 
     def _write_rows_to_csv(self, rows: list[dict]):
@@ -402,6 +455,9 @@ class ExtractionGUI(ttk.Frame):
                     else:
                         self._log(f"[{i}/{total}] {name}: {OVERALL_CONFIDENCE_COLUMN}={conf} ({status})")
                     self.status_var.set(f"Processing {i}/{total}...")
+                elif msg[0] == "ask_scan_size":
+                    _, source_file, n, total, crops = msg
+                    self._ask_scan_size(source_file, n, total, crops)
                 elif msg[0] == "error":
                     _, summary, trace = msg
                     self._log(f"\nERROR -- extraction stopped:\n{trace}")
@@ -443,6 +499,64 @@ class ExtractionGUI(ttk.Frame):
         self.log_text.insert(tk.END, text + "\n")
         self.log_text.see(tk.END)
 
+    # ------------------------------------------------------ OCTA scan size --
+    def _ask_scan_size(self, source_file: str, n: int, total: int, crops: tuple[Path, Path]):
+        """Asks which scan size an OCTA report is, for one whose Scantype couldn't
+        be read, and hands the answer (a DENSITY_PROFILES key, or None to skip)
+        to the waiting worker thread. Closing the dialog counts as Skip."""
+        self.status_var.set(f"Waiting for scan size choice ({n}/{total})...")
+        win = tk.Toplevel(self.master)
+        win.title("Choose scan size")
+        win.transient(self.master)
+        win.resizable(False, False)
+        answered = False
+
+        def answer(scan_size: str | None):
+            nonlocal answered
+            if answered:
+                return
+            answered = True
+            self._scan_size_answers.put(scan_size)
+            win.destroy()
+
+        win.protocol("WM_DELETE_WINDOW", lambda: answer(None))
+
+        ttk.Label(
+            win, text=f"Scan size not read: report {n} of {total}", font=("Segoe UI", 10, "bold"),
+        ).pack(anchor="w", padx=12, pady=(10, 2))
+        ttk.Label(win, text=f"Source file: {source_file}").pack(anchor="w", padx=12)
+
+        scantype_crop, density_crop = crops
+        win._photos = []  # keep references so tkinter doesn't GC them
+        for caption, path, max_dim in (
+            ("Scan line as printed:", scantype_crop, 2 * REVIEW_IMAGE_MAX_DIM),
+            ("Density Map -- the larger the scan, the smaller its grid and numbers:", density_crop, 300),
+        ):
+            ttk.Label(win, text=caption).pack(anchor="w", padx=12, pady=(10, 2))
+            if path.is_file():
+                photo = self._load_crop_photo(path, max_dim)
+                win._photos.append(photo)
+                ttk.Label(win, image=photo, relief="groove").pack(anchor="w", padx=12)
+            else:
+                ttk.Label(win, text="(no image saved)", foreground="#666666").pack(anchor="w", padx=12)
+
+        ttk.Label(
+            win,
+            text="Which scan size is this report? Skip one that is none of these: it is written "
+            "to the CSV as not read.",
+            foreground="#666666",
+            wraplength=420,
+            justify="left",
+        ).pack(anchor="w", padx=12, pady=(10, 0))
+        button_frame = ttk.Frame(win)
+        button_frame.pack(fill="x", padx=12, pady=(6, 12))
+        for label, scan_size in SCAN_SIZE_CHOICES:
+            ttk.Button(button_frame, text=label, command=lambda s=scan_size: answer(s)).pack(side="left", padx=(0, 6))
+        ttk.Button(button_frame, text="Skip", command=lambda: answer(None)).pack(side="right")
+
+        win.grab_set()
+        win.focus_set()
+
     # ----------------------------------------------------------- human review --
     def _build_review_items(self) -> list[ReviewItem]:
         items: list[ReviewItem] = []
@@ -456,11 +570,15 @@ class ExtractionGUI(ttk.Frame):
             if not crops:
                 no_crop_rows.append(row["source_file"])
                 continue
-            for crop_path in crops:
-                key = crop_path.stem
-                for column in CROP_TO_COLUMNS.get(key, [key]):
-                    if column in row:
-                        items.append(ReviewItem(row_index, row["source_file"], column, crop_path))
+            row_items = [
+                ReviewItem(row_index, row["source_file"], column, crop_path)
+                for crop_path in crops
+                for column in CROP_TO_COLUMNS.get(crop_path.stem, [crop_path.stem])
+                if column in row
+            ]
+            # The eye first: settle it before any Nasal/Temporal value is checked.
+            row_items.sort(key=lambda it: it.column != EYE_COLUMN)
+            items.extend(row_items)
         if no_crop_rows:
             self._log(
                 "Note: flagged with no visual crop to review (check manually): "
@@ -535,6 +653,19 @@ class ExtractionGUI(ttk.Frame):
         value_entry.bind("<Return>", lambda _e: self._review_next())
         self.review_value_entry = value_entry
 
+        # R/L eye is answered with a button rather than typed.
+        self.review_eye_frame = ttk.Frame(detail_frame)
+        self.review_eye_buttons = {}
+        for eye, text in (("R", "R  (right eye, OD)"), ("L", "L  (left eye, OS)")):
+            button = ttk.Button(self.review_eye_frame, text=text, command=lambda e=eye: self._review_choose_eye(e))
+            button.bind("<Return>", lambda _e, e=eye: self._review_choose_eye(e))
+            button.pack(side="left", padx=(0, 6))
+            self.review_eye_buttons[eye] = button
+        self.review_eye_note_var = tk.StringVar()
+        ttk.Label(detail_frame, textvariable=self.review_eye_note_var, foreground="#666666").grid(
+            row=5, column=0, columnspan=2, sticky="w", pady=(6, 0)
+        )
+
         ttk.Label(
             detail_frame,
             text="Confirming or editing sets this field's confidence to 100 and,\n"
@@ -552,7 +683,6 @@ class ExtractionGUI(ttk.Frame):
         ttk.Button(button_frame, text="Close", command=self._on_review_close).pack(side="right")
 
         self._render_review_item()
-        value_entry.focus_set()
 
     def _render_review_item(self):
         item = self._review_items[self._review_index]
@@ -565,6 +695,25 @@ class ExtractionGUI(ttk.Frame):
         conf = row.get(_confidence_column(item.column))
         self.review_conf_var.set(f"{conf}" if conf is not None else "n/a")
         self.review_value_var.set(str(row.get(item.column, "")))
+        if item.column == EYE_COLUMN:
+            read = row.get(EYE_COLUMN, "")
+            preselected = read if read in ("L", "R") else DEFAULT_REVIEW_EYE
+            self.review_value_var.set(preselected)
+            self.review_value_entry.grid_remove()
+            self.review_eye_frame.grid(row=3, column=1, sticky="w", pady=(10, 2))
+            self.review_eye_buttons[preselected].focus_set()
+            if EYE_COLUMN in self._review_row_visited[item.row_index]:
+                note = f"Set to {read} earlier -- click the correct eye."
+            elif read in ("L", "R"):
+                note = f"Read as {read} -- click the correct eye."
+            else:
+                note = f"Couldn't be read -- {DEFAULT_REVIEW_EYE} assumed until you click the correct eye."
+            self.review_eye_note_var.set(note)
+        else:
+            self.review_eye_frame.grid_remove()
+            self.review_value_entry.grid()
+            self.review_value_entry.focus_set()
+            self.review_eye_note_var.set("")
 
         self._review_photo = self._load_crop_photo(item.crop_path)
         self.review_image_label.configure(image=self._review_photo)
@@ -572,22 +721,52 @@ class ExtractionGUI(ttk.Frame):
         is_last = self._review_index == total - 1
         self.review_next_button.configure(text="Finish" if is_last else "Save & Next >")
 
-    def _load_crop_photo(self, path: Path):
+    def _load_crop_photo(self, path: Path, max_dim: int = REVIEW_IMAGE_MAX_DIM):
+        """The crop, enlarged by a whole factor while it stays within max_dim."""
         if _PIL_AVAILABLE:
             img = Image.open(path)
             w, h = img.size
-            scale = max(1, REVIEW_IMAGE_MAX_DIM // max(w, h))
+            scale = max(1, max_dim // max(w, h))
             if scale > 1:
                 img = img.resize((w * scale, h * scale), Image.LANCZOS)
             return ImageTk.PhotoImage(img)
         photo = tk.PhotoImage(file=str(path))
-        scale = max(1, REVIEW_IMAGE_MAX_DIM // max(photo.width(), photo.height()))
+        scale = max(1, max_dim // max(photo.width(), photo.height()))
         return photo.zoom(scale, scale) if scale > 1 else photo
+
+    def _review_choose_eye(self, eye: str):
+        self.review_value_var.set(eye)
+        self._review_next()
+
+    def _commit_eye(self, item: ReviewItem, row: dict):
+        """Record the reviewed eye and, if it differs from the eye the sector
+        columns were labelled for, move every Nasal/Temporal value to the other
+        eye's column (extract.remap_eye_columns). Pending review items and the
+        visited set for this report follow their values, so each crop stays with
+        the number it shows."""
+        new_eye = self.review_value_var.get().strip()
+        if new_eye not in ("L", "R"):
+            new_eye = DEFAULT_REVIEW_EYE
+        moved = remap_eye_columns(row, mapping_eye(row.get(EYE_COLUMN, "")), new_eye)
+        row[EYE_COLUMN] = new_eye
+        if moved:
+            for other in self._review_items:
+                if other.row_index == item.row_index and other.column in moved:
+                    other.column = moved[other.column]
+            visited = self._review_row_visited[item.row_index]
+            self._review_row_visited[item.row_index] = {moved.get(c, c) for c in visited}
+            self._log(f"{row['source_file']}: R/L eye set to {new_eye} -- Nasal/Temporal values moved to match")
+        expected = filename_eye(row["source_file"])
+        if expected:
+            row["filename_eye_match"] = expected == new_eye
 
     def _commit_current_review_item(self):
         item = self._review_items[self._review_index]
         row = self.last_rows[item.row_index]
-        row[item.column] = self.review_value_var.get().strip()
+        if item.column == EYE_COLUMN:
+            self._commit_eye(item, row)
+        else:
+            row[item.column] = self.review_value_var.get().strip()
         row[_confidence_column(item.column)] = 100.0
         if row.get("report_type") in DERIVED_AGE_REPORT_TYPES and item.column in DATE_COLUMNS:
             _apply_reviewed_date(row, item.column)

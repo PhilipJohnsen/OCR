@@ -133,9 +133,15 @@ GCL_PLUS_SECTOR_BOXES = {
 # the digits' ink extents at this cutoff plus a 3px margin.
 GCL_DARK_THRESHOLD = 60
 
-# The "Average thickness RNFL(um)" panel isn't read -- its three values are
-# derived from the RNFL clock wheel instead (see src/extract.py's
-# derive_rnfl_thickness).
+# The "Average thickness RNFL(um)" panel: the CSV's three averages are derived
+# from the RNFL clock wheel (src/extract.py's derive_rnfl_thickness), and the
+# printed ones are read only to check the wheel against (_check_rnfl_averages).
+# Each box ends just above that row's underline rule (y 481, 505, 529).
+RNFL_AVERAGE_BOXES = {
+    "total": (1086, 462, 1252, 480),
+    "superior": (1086, 486, 1252, 504),
+    "inferior": (1086, 510, 1252, 528),
+}
 
 # Disc Topography panel: ten "Label (unit)   value" rows, read the same way
 # as the header TEXT_FIELDS (OCR the row, regex out the trailing number).

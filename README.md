@@ -84,10 +84,32 @@ Every value has its own column plus a `<name> confidence` column (0–100).
 | Column | Meaning |
 |---|---|
 | `avg_confidence` | Average confidence across the report |
-| `needs_human_review` | `True` if a field is < 90, the average is < 80, scan quality is low, or the filename doesn't match |
+| `needs_human_review` | `True` if a field is < 90, the average is < 80, a cross-check fails, scan quality is low, or the filename doesn't match |
 | `human_reviewed` | `True` once all flagged fields were checked in Human Review |
 | `filename_patient_id_match` / `filename_eye_match` | Filename check (empty if not Topcon's pattern) |
 | `layout_error` | Why a report couldn't be read (e.g. wrong image size) |
+| `rnfl_average_check` | GlaucomaHood and GlaucomaReport: `ok`, or which RNFL values didn't add up (see below) |
+| `disc_topography_check` | GlaucomaReport: `ok`, `not printed`, `not checkable: …` (a value missing) or `failed: …` |
+
+**Cross-checks.** Some printed values are calculated from others, so a value can
+be read confidently and still be caught as wrong. A failed check sends every
+value involved to Human Review, since it shows that one of them is wrong but not
+which. The two check columns describe the automatic read; they aren't updated by
+Human Review.
+
+- *GlaucomaHood:* each RNFL quadrant must equal the mean of its three clock
+  hours (within 1). If not, all 16 RNFL values go to review.
+- *GlaucomaReport:* the printed "Average thickness RNFL" values (total, superior,
+  inferior) must match the averages calculated from the 12 clock hours (within 1,
+  because Topcon averages the unrounded values). If not, or if a printed average
+  can't be read, all 12 clock-hour values go to review. The CSV's averages are
+  still the calculated ones.
+- *Disc topography:* Rim Area = Disc Area − Cup Area, C/D Area Ratio =
+  Cup Area / Disc Area and Linear CDR = √(C/D Area Ratio), each allowing for the
+  rounding to 0.01. The values of a relation that fails go to review.
+- *Missing digits:* an RNFL or GCL sector value below 10 or starting with 0 is
+  flagged. On GlaucomaReport, so is a value whose printed number continues past
+  the digits read.
 
 On OCTA reports, confidence means something slightly different for two kinds of
 field, because OCR's own score is unreliable on them:
@@ -99,6 +121,15 @@ field, because OCR's own score is unreliable on them:
   passing unreviewed would go straight into numeric analysis, so expect most of
   them to need review. In a stress test of 12,000 known numbers, none of the 106
   values at 95 or above were wrong, but that doesn't guarantee a value is correct.
+- *Scan size:* the Density Map is read with a template for the scan size, taken
+  from the mm part of `Scantype` and written to `Scan size`: `3.0x3.0`,
+  `4.5x4.5` or `6.0x6.0`. The mm part must be read at confidence 85 or more
+  (correct reads score 88–91, a bit below other fields). Larger scans print smaller numbers, so expect more of
+  their density values to need review (on 6.0x6.0, nearly all of them). A report
+  whose scan size can't be read, or is read below 85, is handled after all the others: a dialog shows
+  its scan line and Density Map, and you choose **3x3**, **4.5x4.5** or **6x6**,
+  or **Skip** if it is none of these. A skipped report is written with
+  `layout_error` set and its density values empty.
 - *Dates and layer ranges* are also read several times and flagged if the reads
   differ, even at a high score. A layer name the program doesn't recognize is
   always flagged. If that name is correct, add it to `LAYER_BOUNDARIES` in
@@ -115,6 +146,11 @@ rewrites the CSV.
   checked, it gets `needs_human_review = False`, `human_reviewed = True`.
 - Unfinished reports stay flagged. Continue via **Human Review...** in the main window.
 - Correcting DOB or Capture Date recalculates Age.
+- **R/L eye** is answered with two buttons, **R** or **L**, and comes first
+  among a report's fields. The eye that was read is pre-selected, or **R** if
+  it couldn't be read. Choosing the other eye moves every Nasal/Temporal value
+  (RNFL sectors, GCL sectors, OCTA density) to the other eye's column, and
+  rechecks `filename_eye_match`.
 - Reports flagged with nothing to crop (wrong size, low quality, filename
   mismatch) are logged as *"flagged with no visual crop to review (check
   manually)"*. Check the original image yourself.
@@ -244,9 +280,11 @@ PACKAGING.md              Packaging details
 3. **Check geometry**: exact size for GlaucomaHood; line-based alignment for
    GlaucomaReport. Misfits get `layout_error`.
 4. **Read** each field from a fixed pixel box, upscaled 4×, with Tesseract.
-5. **Validate** and range-check (e.g. RNFL 0–350 µm, age 0–120); name sectors by eye.
-6. **Flag** low-confidence, low-quality or mismatched reports and save review crops.
-7. **Write** the fully quoted CSV.
+5. **Validate** and range-check (e.g. RNFL 10–350 µm, age 0–120); name sectors by eye.
+6. **Cross-check** values the report calculates from each other (RNFL averages,
+   disc topography).
+7. **Flag** low-confidence, low-quality, inconsistent or mismatched reports and save review crops.
+8. **Write** the fully quoted CSV.
 
 **Adding a report type:** copy a file in `vision/config/` and measure the pixel
 boxes on a standard-resolution export. Register it in `REPORT_CONFIGS`

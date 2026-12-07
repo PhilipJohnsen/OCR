@@ -197,6 +197,23 @@ def extract_year_first_date(image: np.ndarray, line_box: tuple[int, int, int, in
     return FieldResult(value=value, confidence=conf, valid=parsed is not None), parsed
 
 
+def extract_scan_size(
+    image: np.ndarray, box: tuple[int, int, int, int], pattern: str, border: int = 0,
+) -> tuple[str | None, float, str]:
+    """The mm part of a Scantype line such as "Scan: 3D(4.5x4.5mm - 320x320)",
+    normalized to "4.5x4.5", with the confidence of only the word(s) it was read
+    from -- the pixel count after it can read badly without the size being in
+    doubt. `pattern` has four groups: whole and tenth mm of the width, then of
+    the height. Returns (size or None, confidence, the line as read)."""
+    words = ocr.read_line_words(ocr.crop(image, box), border=border)
+    line = " ".join(w for w, _ in words)
+    m = re.search(pattern, line)
+    if not m:
+        return None, 0.0, line
+    size = f"{int(m.group(1))}.{m.group(2)}x{int(m.group(3))}.{m.group(4)}"
+    return size, _confidence_for_span(words, m.span()), line
+
+
 DATE_TEXT_RE = re.compile(r"^\s*(\d{1,2})\s*[/.\-]\s*(\d{1,2})\s*[/.\-]\s*(\d{4})\s*$")
 
 

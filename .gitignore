@@ -22,6 +22,9 @@ vision/reference/review/
 # Local virtual environment
 .venv/
 
+#Reference images and data
+reference/
+
 # Real Topcon exports carry the patient's CPR number in the filename -- keep
 # them local, never commit (only anonymized samples belong in reference/)
 *_OCTReport_*
